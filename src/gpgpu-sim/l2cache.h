@@ -211,6 +211,9 @@ class memory_sub_partition {
   // last_update so the L2-ICNT limiter matches updated memory_config.
   void reset_L2_to_icnt_rate_limiter_state();
 
+  // Same as above but for the DRAM-to-L2 limiter.
+  void reset_dram_to_L2_rate_limiter_state();
+
  private:
   // data
   unsigned m_id;  //< the global sub partition ID
@@ -257,6 +260,19 @@ class memory_sub_partition {
   unsigned long long m_L2_to_icnt_last_update;
 
   void update_L2_to_icnt_credit();
+
+  // DRAM-to-L2 rate limiter state (token bucket in cycles).
+  unsigned m_dram_to_L2_credit;
+  unsigned long long m_dram_to_L2_last_update;
+
+  void update_dram_to_L2_credit();
+
+  // Strict-spacing (initiation_interval) throttle state. Holds the cycle of
+  // the last successful pop; the next pop is permitted only when
+  // (now - last_pop_cycle) >= initiation_interval. No bursting.
+  // ULLONG_MAX sentinel = no prior pop, so the first response is unblocked.
+  unsigned long long m_L2_to_icnt_last_pop_cycle;
+  unsigned long long m_dram_to_L2_last_pop_cycle;
 };
 
 class L2interface : public mem_fetch_interface {

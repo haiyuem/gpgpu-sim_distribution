@@ -305,7 +305,30 @@ void memory_config::reg_options(class OptionParser *opp) {
                          "DRAM latency (default 30)", "30");
   option_parser_register(
       opp, "-gpgpu_l2_to_icnt_response_period", OPT_UINT32, &gpgpu_l2_to_icnt_response_period,
-      "L2-to-ICNT rate limiter period in cycles (0 = unlimited)", "1");
+      "L2-to-ICNT rate limiter (token bucket) period in cycles (0 = unlimited). "
+      "Mutually exclusive with -gpgpu_l2_to_icnt_response_initiation_interval.",
+      "0");
+  option_parser_register(
+      opp, "-gpgpu_dram_to_l2_response_period", OPT_UINT32, &gpgpu_dram_to_l2_response_period,
+      "DRAM-to-L2 rate limiter (token bucket) period in cycles (0 = unlimited). "
+      "Mutually exclusive with -gpgpu_dram_to_l2_response_initiation_interval.",
+      "0");
+  option_parser_register(
+      opp, "-gpgpu_l2_to_icnt_response_initiation_interval", OPT_UINT32,
+      &gpgpu_l2_to_icnt_response_initiation_interval,
+      "L2-to-ICNT strict-spacing initiation interval in cycles (0 = disabled). "
+      "Models initiation_interval semantics: pop only after >=N cycles since "
+      "previous pop, no bursting. Mutually exclusive with "
+      "-gpgpu_l2_to_icnt_response_period.",
+      "0");
+  option_parser_register(
+      opp, "-gpgpu_dram_to_l2_response_initiation_interval", OPT_UINT32,
+      &gpgpu_dram_to_l2_response_initiation_interval,
+      "DRAM-to-L2 strict-spacing initiation interval in cycles (0 = disabled). "
+      "Models initiation_interval semantics: pop only after >=N cycles since "
+      "previous pop, no bursting. Mutually exclusive with "
+      "-gpgpu_dram_to_l2_response_period.",
+      "0");
   option_parser_register(opp, "-dram_dual_bus_interface", OPT_UINT32,
                          &dual_bus_interface,
                          "dual_bus_interface (default = 0) ", "0");
@@ -1003,6 +1026,7 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
   gpgpu_ctx = ctx;
   m_shader_config = &m_config.m_shader_config;
   m_memory_config = &m_config.m_memory_config;
+  m_memory_config->validate_throttle_config();
   ctx->ptx_parser->set_ptx_warp_size(m_shader_config);
   ptx_file_line_stats_create_exposed_latency_tracker(m_config.num_shader());
 
@@ -1148,6 +1172,29 @@ const struct cudaDeviceProp *gpgpu_sim::get_prop() const {
 
 enum divergence_support_t gpgpu_sim::simd_model() const {
   return m_shader_config->model;
+}
+
+void memory_config::validate_throttle_config() const {
+  if (gpgpu_l2_to_icnt_response_period != 0 &&
+      gpgpu_l2_to_icnt_response_initiation_interval != 0) {
+    fprintf(stderr,
+            "GPGPU-Sim: ERROR - both -gpgpu_l2_to_icnt_response_period (%u) "
+            "and -gpgpu_l2_to_icnt_response_initiation_interval (%u) are set. "
+            "Pick exactly one L2-to-ICNT throttle mode.\n",
+            gpgpu_l2_to_icnt_response_period,
+            gpgpu_l2_to_icnt_response_initiation_interval);
+    abort();
+  }
+  if (gpgpu_dram_to_l2_response_period != 0 &&
+      gpgpu_dram_to_l2_response_initiation_interval != 0) {
+    fprintf(stderr,
+            "GPGPU-Sim: ERROR - both -gpgpu_dram_to_l2_response_period (%u) "
+            "and -gpgpu_dram_to_l2_response_initiation_interval (%u) are set. "
+            "Pick exactly one DRAM-to-L2 throttle mode.\n",
+            gpgpu_dram_to_l2_response_period,
+            gpgpu_dram_to_l2_response_initiation_interval);
+    abort();
+  }
 }
 
 void gpgpu_sim_config::init_clock_domains(void) {
@@ -2453,8 +2500,11 @@ void gpgpu_sim::reload_config_file() {
   cfg->init_clock_domains();
   reinit_clock_domains();
 
-  for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++)
+  m_memory_config->validate_throttle_config();
+  for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++) {
     m_memory_sub_partition[i]->reset_L2_to_icnt_rate_limiter_state();
+    m_memory_sub_partition[i]->reset_dram_to_L2_rate_limiter_state();
+  }
 }
 
 simt_core_cluster *gpgpu_sim::getSIMTCluster() { return *m_cluster; }

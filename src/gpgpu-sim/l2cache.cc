@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <climits>
 #include <list>
 #include <set>
 
@@ -429,6 +430,10 @@ memory_sub_partition::memory_sub_partition(unsigned sub_partition_id,
   m_memcpy_cycle_offset = 0;
    m_L2_to_icnt_credit = 0;
    m_L2_to_icnt_last_update = 0;
+   m_dram_to_L2_credit = 0;
+   m_dram_to_L2_last_update = 0;
+   m_L2_to_icnt_last_pop_cycle = ULLONG_MAX;
+   m_dram_to_L2_last_pop_cycle = ULLONG_MAX;
 
   assert(m_id < m_config->m_n_mem_sub_partition);
 
@@ -459,6 +464,16 @@ void memory_sub_partition::reset_L2_to_icnt_rate_limiter_state() {
   m_L2_to_icnt_credit = 0;
   m_L2_to_icnt_last_update =
       m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  // Also clear strict-spacing state so a mode flip in -reload_config starts
+  // fresh instead of inheriting a stale last_pop_cycle from the prior mode.
+  m_L2_to_icnt_last_pop_cycle = ULLONG_MAX;
+}
+
+void memory_sub_partition::reset_dram_to_L2_rate_limiter_state() {
+  m_dram_to_L2_credit = 0;
+  m_dram_to_L2_last_update =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  m_dram_to_L2_last_pop_cycle = ULLONG_MAX;
 }
 
 memory_sub_partition::~memory_sub_partition() {
@@ -499,22 +514,45 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
   }
 
   // DRAM to L2 (texture) and icnt (not texture)
-  if (!m_dram_L2_queue->empty()) {
+  update_dram_to_L2_credit();
+  unsigned long long now_cycle =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  bool dram_to_L2_rate_ok =
+      (m_config->gpgpu_dram_to_l2_response_period == 0) ||
+      (m_dram_to_L2_credit > 0);
+  // Strict-spacing (initiation_interval) gate: pop only if at least N cycles
+  // have elapsed since the previous pop. ULLONG_MAX sentinel = no prior pop.
+  bool dram_to_L2_spacing_ok =
+      (m_config->gpgpu_dram_to_l2_response_initiation_interval == 0) ||
+      (m_dram_to_L2_last_pop_cycle == ULLONG_MAX) ||
+      ((now_cycle - m_dram_to_L2_last_pop_cycle) >=
+       m_config->gpgpu_dram_to_l2_response_initiation_interval);
+  if (!m_dram_L2_queue->empty() && dram_to_L2_rate_ok &&
+      dram_to_L2_spacing_ok) {
     mem_fetch *mf = m_dram_L2_queue->top();
+    bool dram_to_L2_popped = false;
     if (!m_config->m_L2_config.disabled() && m_L2cache->waiting_for_fill(mf)) {
       if (m_L2cache->fill_port_free()) {
-        mf->set_status(IN_PARTITION_L2_FILL_QUEUE,
-                       m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
-        m_L2cache->fill(mf, m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
-                                m_memcpy_cycle_offset);
+        mf->set_status(IN_PARTITION_L2_FILL_QUEUE, now_cycle);
+        m_L2cache->fill(mf, now_cycle + m_memcpy_cycle_offset);
         m_dram_L2_queue->pop();
+        dram_to_L2_popped = true;
       }
     } else if (!m_L2_icnt_queue->full()) {
       if (mf->is_write() && mf->get_type() == WRITE_ACK)
-        mf->set_status(IN_PARTITION_L2_TO_ICNT_QUEUE,
-                       m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+        mf->set_status(IN_PARTITION_L2_TO_ICNT_QUEUE, now_cycle);
       m_L2_icnt_queue->push(mf);
       m_dram_L2_queue->pop();
+      dram_to_L2_popped = true;
+    }
+    if (dram_to_L2_popped) {
+      if (m_config->gpgpu_dram_to_l2_response_period != 0 &&
+          m_dram_to_L2_credit > 0) {
+        m_dram_to_L2_credit--;
+      }
+      if (m_config->gpgpu_dram_to_l2_response_initiation_interval != 0) {
+        m_dram_to_L2_last_pop_cycle = now_cycle;
+      }
     }
   }
 
@@ -837,12 +875,24 @@ mem_fetch *memory_sub_partition::pop() {
     return NULL;
   }
 
+  unsigned long long now_cycle =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  if (m_config->gpgpu_l2_to_icnt_response_initiation_interval != 0 &&
+      m_L2_to_icnt_last_pop_cycle != ULLONG_MAX &&
+      (now_cycle - m_L2_to_icnt_last_pop_cycle) <
+          m_config->gpgpu_l2_to_icnt_response_initiation_interval) {
+    return NULL;
+  }
+
   m_L2_icnt_queue->pop();
   m_request_tracker.erase(mf);
   if (mf->isatomic()) mf->do_atomic();
 
   if (m_config->gpgpu_l2_to_icnt_response_period != 0 && m_L2_to_icnt_credit > 0) {
     m_L2_to_icnt_credit--;
+  }
+  if (m_config->gpgpu_l2_to_icnt_response_initiation_interval != 0) {
+    m_L2_to_icnt_last_pop_cycle = now_cycle;
   }
 
   return mf;
@@ -865,6 +915,16 @@ mem_fetch *memory_sub_partition::top() {
     return NULL;
   }
 
+  if (mf && m_config->gpgpu_l2_to_icnt_response_initiation_interval != 0 &&
+      m_L2_to_icnt_last_pop_cycle != ULLONG_MAX) {
+    unsigned long long now_cycle =
+        m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+    if ((now_cycle - m_L2_to_icnt_last_pop_cycle) <
+        m_config->gpgpu_l2_to_icnt_response_initiation_interval) {
+      return NULL;
+    }
+  }
+
   return mf;
 }
 
@@ -885,6 +945,26 @@ void memory_sub_partition::update_L2_to_icnt_credit() {
     if (new_credit > 1000000ULL) new_credit = 1000000ULL;
     m_L2_to_icnt_credit = (unsigned)new_credit;
     m_L2_to_icnt_last_update += new_tokens * period;
+  }
+}
+
+void memory_sub_partition::update_dram_to_L2_credit() {
+  unsigned period = m_config->gpgpu_dram_to_l2_response_period;
+  if (period == 0) return;
+
+  unsigned long long now =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  if (now <= m_dram_to_L2_last_update) return;
+
+  unsigned long long delta = now - m_dram_to_L2_last_update;
+  unsigned long long new_tokens = delta / period;
+
+  if (new_tokens > 0) {
+    unsigned long long new_credit =
+        (unsigned long long)m_dram_to_L2_credit + new_tokens;
+    if (new_credit > 1000000ULL) new_credit = 1000000ULL;
+    m_dram_to_L2_credit = (unsigned)new_credit;
+    m_dram_to_L2_last_update += new_tokens * period;
   }
 }
 

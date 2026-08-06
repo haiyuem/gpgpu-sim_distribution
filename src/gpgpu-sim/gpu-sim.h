@@ -317,6 +317,11 @@ class memory_config {
   }
   void reg_options(class OptionParser *opp);
 
+  // Aborts if both the token-bucket period and the strict-spacing
+  // initiation-interval throttle are enabled on the same path. Call once at
+  // startup and once after -reload_config to catch dynamic mis-config too.
+  void validate_throttle_config() const;
+
   /**
    * @brief Check if the config script is in SST mode
    *
@@ -345,8 +350,22 @@ class memory_config {
   unsigned dram_latency;
 
   // L2-to-ICNT rate limiter: add 1 credit every gpgpu_l2_to_icnt_response_period cycles.
-  // 0 disables the limiter (unlimited credits).
+  // 0 disables the limiter (unlimited credits). Token bucket — bursts allowed.
   unsigned gpgpu_l2_to_icnt_response_period;
+
+  // DRAM-to-L2 rate limiter: add 1 credit every gpgpu_dram_to_l2_response_period
+  // cycles. 0 disables the limiter (unlimited credits). Token bucket — bursts allowed.
+  unsigned gpgpu_dram_to_l2_response_period;
+
+  // L2-to-ICNT strict-spacing throttle: pop only after >=N cycles since previous
+  // pop. 0 disables. Mirrors functional-unit initiation_interval semantics —
+  // no token accumulation, no bursting.
+  unsigned gpgpu_l2_to_icnt_response_initiation_interval;
+
+  // DRAM-to-L2 strict-spacing throttle: pop only after >=N cycles since previous
+  // pop. 0 disables. Mirrors functional-unit initiation_interval semantics —
+  // no token accumulation, no bursting.
+  unsigned gpgpu_dram_to_l2_response_initiation_interval;
 
   // DRAM parameters
 
