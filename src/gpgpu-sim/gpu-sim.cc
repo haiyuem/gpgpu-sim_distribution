@@ -2495,6 +2495,24 @@ void gpgpu_sim::reload_config_file() {
   printf("GPGPU-Sim: options after reload_config:\n");
   option_parser_print(opp, stdout);
   fflush(stdout);
+  // [dynbw] dram_atom_size is derived from BL/busW/n_mem_per_ctrlr once in
+  // memory_config::init() (gpu-sim.h); dram.cc consumes only the derived value
+  // per burst, so a reloaded -gpgpu_dram_buswidth / -gpgpu_dram_burst_length had
+  // no effect. Recompute it here; no-op unless the product actually changed.
+  // The memory_config object is the (non-const) gpgpu_sim_config member that
+  // m_memory_config points to, so the const_cast is well defined.
+  {
+    memory_config *mc = const_cast<memory_config *>(m_memory_config);
+    unsigned new_atom = mc->BL * mc->busW * mc->gpu_n_mem_per_ctrlr;
+    if (new_atom != mc->dram_atom_size) {
+      printf("GPGPU-Sim: reload_config: dram_atom_size %u -> %u "
+             "(BL=%u busW=%u n_mem_per_ctrlr=%u)\n",
+             mc->dram_atom_size, new_atom, mc->BL, mc->busW,
+             mc->gpu_n_mem_per_ctrlr);
+      mc->dram_atom_size = new_atom;
+      fflush(stdout);
+    }
+  }
   // Re-parse gpgpu_clock_domains into dram_freq, *_period, etc. (cfg is
   // non-const; m_config in gpgpu_sim is const ref so we can't call it there).
   cfg->init_clock_domains();

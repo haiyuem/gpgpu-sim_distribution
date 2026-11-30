@@ -199,6 +199,9 @@ dram_req_t::dram_req_t(class mem_fetch *mf, unsigned banks,
                        class gpgpu_sim *gpu) {
   txbytes = 0;
   dqbytes = 0;
+  n_col_issued = 0;
+  n_col_drained = 0;
+  issue_done = false;
   data = mf;
   m_gpu = gpu;
 
@@ -296,8 +299,12 @@ void dram_t::cycle() {
              cmd->col + cmd->dqbytes);
 #endif
       cmd->dqbytes += m_config->dram_atom_size;
+      cmd->n_col_drained++;
 
-      if (cmd->dqbytes >= cmd->nbytes) {
+      // [dynbw] was: if (cmd->dqbytes >= cmd->nbytes). With a reloaded (smaller)
+      // atom, a request fully issued under the old atom never reached nbytes
+      // here and leaked forever (-> memory partition busy -> deadlock).
+      if (cmd->issue_done && cmd->n_col_drained == cmd->n_col_issued) {
         mem_fetch *data = cmd->data;
         data->set_status(IN_PARTITION_MC_RETURNQ,
                          m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
@@ -568,6 +575,7 @@ bool dram_t::issue_col_command(int j) {
       }
       rwq->push(bk[j]->mrq);
       bk[j]->mrq->txbytes += m_config->dram_atom_size;
+      bk[j]->mrq->n_col_issued++;
       CCDc = m_config->tCCD;
       bkgrp[grp]->CCDLc = m_config->tCCDL;
       RTWc = m_config->tRTW;
@@ -590,6 +598,7 @@ bool dram_t::issue_col_command(int j) {
 #endif
       // transfer done
       if (!(bk[j]->mrq->txbytes < bk[j]->mrq->nbytes)) {
+        bk[j]->mrq->issue_done = true;
         bk[j]->mrq = NULL;
       }
     } else
@@ -604,6 +613,7 @@ bool dram_t::issue_col_command(int j) {
         rwq->push(bk[j]->mrq);
 
         bk[j]->mrq->txbytes += m_config->dram_atom_size;
+        bk[j]->mrq->n_col_issued++;
         CCDc = m_config->tCCD;
         bkgrp[grp]->CCDLc = m_config->tCCDL;
         WTRc = m_config->tWTR;
@@ -624,6 +634,7 @@ bool dram_t::issue_col_command(int j) {
 #endif
         // transfer done
         if (!(bk[j]->mrq->txbytes < bk[j]->mrq->nbytes)) {
+          bk[j]->mrq->issue_done = true;
           bk[j]->mrq = NULL;
         }
       }

@@ -61,6 +61,16 @@ class dram_req_t {
   unsigned int nbytes;
   unsigned int txbytes;
   unsigned int dqbytes;
+  // [dynbw] Completion is tracked per column command, not per byte, so that a
+  // mid-run change of dram_atom_size (reload_config of -gpgpu_dram_buswidth /
+  // -gpgpu_dram_burst_length) cannot strand a request that was issued with the
+  // old atom and drained with the new one (or free it early in the reverse
+  // case). Each issue_col_command push into rwq bumps n_col_issued; each pop
+  // in dram_t::cycle bumps n_col_drained; the request is done once the bank
+  // finished issuing (issue_done) and every pushed command has been drained.
+  unsigned int n_col_issued;
+  unsigned int n_col_drained;
+  bool issue_done;
   unsigned int age;
   unsigned int timestamp;
   unsigned char rw;  // is the request a read or a write?
