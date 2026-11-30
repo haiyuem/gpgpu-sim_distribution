@@ -439,6 +439,11 @@ class memory_sub_partition {
   // the gpgpu-sim cycle counters.
   unsigned m_memcpy_cycle_offset;
 
+  // [differential-arch port] L2-to-ICNT rate limiter state (token bucket).
+  unsigned m_L2_to_icnt_credit;
+  unsigned long long m_L2_to_icnt_last_update;
+  void update_L2_to_icnt_credit();
+
   // Load request coalescer
   L2RequestCoalescer *m_lrc;
 

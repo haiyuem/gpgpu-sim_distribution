@@ -365,6 +365,10 @@ class memory_config {
 
   unsigned rop_latency;
   unsigned dram_latency;
+  // [differential-arch port] L2-to-ICNT rate limiter (token bucket): one
+  // credit every this many cycles; each response popped from L2 uses one.
+  // 0 = unlimited (baseline behavior).
+  unsigned gpgpu_l2_to_icnt_response_period;
 
   // DRAM parameters
 
