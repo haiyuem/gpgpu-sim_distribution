@@ -328,6 +328,7 @@ class memory_partition_unit {
   class gpgpu_sim *m_gpu;
 };
 
+extern unsigned long long g_dbg_peer_escapes;
 class memory_sub_partition {
  public:
   memory_sub_partition(unsigned sub_partition_id, const memory_config *config,
@@ -372,6 +373,9 @@ class memory_sub_partition {
   void visualizer_print(gzFile visualizer_file);
   void print_cache_stat(unsigned &accesses, unsigned &misses) const;
   void print(FILE *fp) const;
+  void dbg_dump(FILE *fp);
+  mem_fetch *m_dbg_blocked_mf = NULL;
+  unsigned long long m_dbg_blocked_since = 0;
 
   void accumulate_L2cache_stats(class cache_stats &l2_stats) const;
   void get_L2cache_sub_stats(struct cache_sub_stats &css) const;

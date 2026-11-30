@@ -1574,6 +1574,26 @@ void gpgpu_sim::deadlock_check() {
       printf("GPGPU-Sim uArch DEADLOCK:  iterconnect contains traffic\n");
       icnt_display_state(stdout);
     }
+    // ---- DEBUG instrumentation ----
+    printf("==== DBG DUMP @ gpu_sim_cycle %llu gpu_sim_insn %llu ====\n",
+           (unsigned long long)gpu_sim_cycle, (unsigned long long)gpu_sim_insn);
+    for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++) {
+      if (m_memory_sub_partition[i]->busy() || getenv("DBG_ALL_SUBP"))
+        m_memory_sub_partition[i]->dbg_dump(stdout);
+    }
+    for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+      m_cluster[i]->dbg_dump(stdout);
+    fflush(stdout);
+    {
+      static int dbg_dumps = 0;
+      const char *cont = getenv("DBG_DEADLOCK_CONTINUE");
+      if (cont && ++dbg_dumps < atoi(cont)) {
+        printf("DBG: continuing after deadlock dump %d\n", dbg_dumps);
+        gpu_deadlock = false;
+        fflush(stdout);
+        return;
+      }
+    }
     printf(
         "\nRe-run the simulator in gdb and use debug routines in .gdbinit to "
         "debug this\n");
@@ -1719,6 +1739,7 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   printf("gpu_sim_insn = %lld\n", gpu_sim_insn);
   printf("gpu_ipc = %12.4f\n", (float)gpu_sim_insn / gpu_sim_cycle);
   printf("gpu_tot_sim_cycle = %lld\n", gpu_tot_sim_cycle + gpu_sim_cycle);
+  { extern unsigned long long g_dbg_orphan_events; printf("DBG_l2_orphan_reservation_events = %llu\n", g_dbg_orphan_events); printf("DBG_l2_peer_escapes = %llu\n", g_dbg_peer_escapes); extern unsigned long long g_dbg_trywait_escapes; printf("DBG_trywait_escapes = %llu\n", g_dbg_trywait_escapes); }
   printf("gpu_tot_sim_insn = %lld\n", gpu_tot_sim_insn + gpu_sim_insn);
   printf("gpu_tot_ipc = %12.4f\n", (float)(gpu_tot_sim_insn + gpu_sim_insn) /
                                        (gpu_tot_sim_cycle + gpu_sim_cycle));

@@ -297,6 +297,7 @@ class shd_warp_t {
   void inc_trywait_retries() { m_trywait_retries++; }
   void reset_trywait_retries() { m_trywait_retries = 0; }
   bool get_trywait_acquired() const { return m_trywait_acquired; }
+  void dbg_dump(FILE *fp);
   void set_trywait_acquired(bool acquired) { m_trywait_acquired = acquired; }
 
   // mbarrier try_wait cycle tracking
@@ -2752,6 +2753,8 @@ class shader_core_ctx : public core_t {
   simt_core_cluster *get_simt_core_cluster() const { return m_cluster; }
 
   unsigned get_not_completed() const { return m_not_completed; }
+  void dbg_dump_warps(FILE *fp);
+  ldst_unit *dbg_ldst() { return m_ldst_unit; }
   unsigned get_n_active_cta() const { return m_n_active_cta; }
   unsigned isactive() const {
     if (m_n_active_cta > 0)
@@ -3320,6 +3323,7 @@ class simt_core_cluster {
   unsigned max_cta(const kernel_info_t &kernel);
   unsigned get_not_completed() const;
   void print_not_completed(FILE *fp) const;
+  void dbg_dump(FILE *fp);
   unsigned get_n_active_cta() const;
   unsigned get_n_active_sms() const;
   gpgpu_sim *get_gpu() { return m_gpu; }

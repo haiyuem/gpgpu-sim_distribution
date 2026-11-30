@@ -1267,6 +1267,7 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
   m_warp[warp_id]->set_next_pc(next_inst->pc + next_inst->isize);
 }
 
+extern unsigned long long g_dbg_trywait_escapes;
 bool shader_core_ctx::check_trywait_ready(const warp_inst_t *pI,
                                           unsigned warp_id) {
   // Check if TRYWAIT can proceed (mbarrier acquired for all active lanes)
@@ -1309,6 +1310,15 @@ bool shader_core_ctx::check_trywait_ready(const warp_inst_t *pI,
       }
       if (m_ldst_unit->mbarrier_waiting(cuda_cluster_cta_identifier,
                                         cuda_cta_id, mbar_addr, mbar_phase)) {
+        // DEBUG/FIX (trywait hang escape): if the whole GPU has committed no
+        // instruction for DBG_TRYWAIT_ESCAPE cycles, the arrive this warp waits
+        // for can never come (all other warps exited / are also waiting):
+        // treat the mbarrier as acquired so the warp can drain.
+        static long long tw_esc = getenv("DBG_TRYWAIT_ESCAPE") ? atoll(getenv("DBG_TRYWAIT_ESCAPE")) : 0;
+        if (tw_esc > 0 && (long long)(m_gpu->gpu_sim_cycle - m_gpu->gpu_sim_insn_last_update) >= tw_esc) {
+          g_dbg_trywait_escapes++;
+          continue;
+        }
         all_acquired = false;
 
         // In replay region - check retry count
@@ -5953,4 +5963,55 @@ void opndcoll_simple_t::dump(FILE *fp) const {
 void opndcoll_simple_t::add_port(port_vector_t &input, port_vector_t &output,
                                  uint_vector_t cu_sets) {
   m_in_ports.push_back(input_port_t(input, output, cu_sets));
+}
+
+unsigned long long g_dbg_trywait_escapes = 0;
+// ---- DEBUG instrumentation (AccelSim_latest_debug only) ----
+void shd_warp_t::dbg_dump(FILE *fp) {
+  uint64_t cyc = m_shader->get_gpu()->gpu_tot_sim_cycle + m_shader->get_gpu()->gpu_sim_cycle;
+  fprintf(fp, "  [WARPDBG] sid=%u warp=%u cta=%u dyn=%u n_completed=%u active=%zu done_exit=%d fdone=%d hwdone=%d pc=0x%llx "
+          "inst_in_pipe=%u ibuf_empty=%d stores_out=%u n_atomic=%u membar=%d ldgsts=%d tmabulk=%d gmma=%d(%zu) nanosleep_until=%llu(now %llu) "
+          "bar_wait=%d trywait_retries=%u trywait_acq=%d\n",
+          m_shader->get_sid(), m_warp_id, m_cta_id, m_dynamic_warp_id, n_completed, m_active_threads.count(), m_done_exit,
+          functional_done(), hardware_done(), (unsigned long long)get_pc(), m_inst_in_pipeline, ibuffer_empty(),
+          m_stores_outstanding, m_n_atomic, m_membar, m_waiting_ldgsts, m_waiting_tma_bulk_group, m_waiting_gmma_group,
+          m_gmma_outstanding.size(), (unsigned long long)m_nanosleep_until, (unsigned long long)cyc,
+          m_shader->warp_waiting_at_barrier(m_warp_id), m_trywait_retries, m_trywait_acquired);
+  if (!ibuffer_empty()) {
+    const warp_inst_t *ni = ibuffer_next_inst();
+    if (ni) fprintf(fp, "    next ibuf inst pc=0x%llx op=%d syncs=%d trywait=%d\n", (unsigned long long)ni->pc, (int)ni->op,
+                    ni->is_syncs(), ni->is_syncs_try_wait());
+    if (ni && ni->is_syncs_try_wait()) {
+      for (int i = 0; i < MAX_WARP_SIZE; i++) if (ni->active(i)) {
+        uint32_t a = ni->get_syncs_operand().addr[i];
+        uint32_t ph = ni->get_syncs_operand().u.wait.phase[i];
+        ClusterMbarriersLookupTable &t = m_shader->dbg_ldst()->get_mbarrier_table(ni->get_cuda_cluster_id());
+        mbarrier_t *mb = t.lookup_clustermbar_allow_nonexist(a);
+        fprintf(fp, "    lane%d mbar=0x%x wait_prior_parity=%u ", i, a, ph >> 31);
+        if (mb) fprintf(fp, "cur_phase=%d pending=%u expected=%u tx=%d\n", mb->get_phase(), mb->get_pending_thread_count(),
+                        mb->get_expected_arrival_thread_count(), mb->get_tx_count());
+        else fprintf(fp, "MBAR NOT FOUND\n");
+        break;
+      }
+    }
+  }
+  for (int i = 0; i < MAX_WARP_SIZE; i++) if (m_mbarrier_waiting_entries[i].m_waiting) {
+    fprintf(fp, "    mbar_waiting lane%d addr=0x%x prior=0x%x\n", i, m_mbarrier_waiting_entries[i].m_mbarrier_addr,
+            m_mbarrier_waiting_entries[i].m_mbarrier_prior_phase);
+    break;
+  }
+}
+void shader_core_ctx::dbg_dump_warps(FILE *fp) {
+  fprintf(fp, "[COREDBG sid=%u] not_completed=%u\n", m_sid, m_not_completed);
+  for (unsigned w = 0; w < m_config->max_warps_per_shader; w++) {
+    shd_warp_t *wp = m_warp[w];
+    if (!wp->done_exit() && wp->get_n_completed() < m_config->warp_size && !wp->functional_done())
+      wp->dbg_dump(fp);
+    else if (!wp->done_exit() && wp->inst_in_pipeline())
+      wp->dbg_dump(fp);
+  }
+}
+void simt_core_cluster::dbg_dump(FILE *fp) {
+  for (unsigned i = 0; i < m_config->n_simt_cores_per_cluster; i++)
+    if (m_core[i]->get_not_completed()) m_core[i]->dbg_dump_warps(fp);
 }

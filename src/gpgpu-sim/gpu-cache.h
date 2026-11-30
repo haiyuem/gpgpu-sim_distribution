@@ -1057,6 +1057,7 @@ class mshr_table {
   void display(FILE *fp) const;
   // Returns true if there is a pending read after write
   bool is_read_after_write_pending(new_addr_type block_addr);
+  unsigned dbg_num_used() const { return m_data.size(); }
 
   void check_mshr_parameters(unsigned num_entries, unsigned max_merged) {
     assert(m_num_entries == num_entries &&
@@ -1319,6 +1320,7 @@ class baseline_cache : public cache_t {
   }
 
   virtual ~baseline_cache() { delete m_tag_array; }
+  void dbg_dump(FILE *fp, mem_fetch *head);
 
   void update_cache_parameters(cache_config &config) {
     m_config = config;

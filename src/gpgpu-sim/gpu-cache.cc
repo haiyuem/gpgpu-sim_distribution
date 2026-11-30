@@ -1,3 +1,5 @@
+#include <set>
+unsigned long long g_dbg_orphan_events = 0;
 // Copyright (c) 2009-2021, Tor M. Aamodt, Tayler Hetherington,
 // Vijay Kandiah, Nikos Hardavellas, Mahmoud Khairy, Junrui Pan,
 // Timothy G. Rogers
@@ -1378,10 +1380,24 @@ void baseline_cache::send_read_request(new_addr_type addr,
   bool mshr_hit = m_mshrs.probe(mshr_addr);
   bool mshr_avail = !m_mshrs.full(mshr_addr);
   if (mshr_hit && mshr_avail) {
+    enum cache_request_status ta_status;
     if (read_only)
-      m_tag_array->access(block_addr, time, cache_index, mf);
+      ta_status = m_tag_array->access(block_addr, time, cache_index, mf);
     else
-      m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
+      ta_status = m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
+    // DEBUG/FIX: MSHR hit but the tag array allocated a NEW reservation (line
+    // was evicted/replaced while its fill was still pending, e.g. after a
+    // lazy-fetch-on-read write turned the RESERVED sector MODIFIED). The
+    // pending fill still targets the old cache index, so this new reservation
+    // would never be filled ("orphan" RESERVED sector).
+    if (ta_status == MISS || ta_status == SECTOR_MISS) {
+      g_dbg_orphan_events++;
+      static int fix = getenv("DBG_FIX_ORPHAN") ? atoi(getenv("DBG_FIX_ORPHAN")) : 0;
+      if (fix) {
+        for (auto &e : m_extra_mf_fields)
+          if (e.second.m_block_addr == mshr_addr) e.second.m_cache_index = cache_index;
+      }
+    }
 
     m_mshrs.add(mshr_addr, mf);
     m_stats.inc_stats(mf->get_access_type(), MSHR_HIT, mf->get_streamID());
@@ -2238,6 +2254,64 @@ data_cache::data_cache(const char *name, cache_config &config, int core_id,
               std::string(
                   cache_fail_status_str((cache_reservation_fail_reason)j)),
           m_stats.get_tot_fail_stats(i, j));
+    }
+  }
+}
+
+// ---- DEBUG instrumentation (AccelSim_latest_debug only) ----
+
+static const char *dbg_st(int s){switch(s){case INVALID:return "I";case RESERVED:return "R";case VALID:return "V";case MODIFIED:return "M";default:return "?";}}
+void baseline_cache::dbg_dump(FILE *fp, mem_fetch *head) {
+  fprintf(fp, "  [L2DBG orphan_events_global=%llu]\n", g_dbg_orphan_events);
+  fprintf(fp, "  [L2DBG %s] miss_queue=%zu mshr_used=%u extra_mf=%zu\n", m_name.c_str(),
+          m_miss_queue.size(), m_mshrs.dbg_num_used(), m_extra_mf_fields.size());
+  if (!m_miss_queue.empty()) fprintf(fp, "  [L2DBG] miss_queue head addr=0x%llx dest_chiplet=%u write=%d type=%d\n",
+      (unsigned long long)m_miss_queue.front()->get_addr(), m_miss_queue.front()->get_dest_chiplet(), m_miss_queue.front()->get_is_write(), (int)m_miss_queue.front()->get_type());
+  std::set<unsigned> idx_with_pending;
+  for (auto &e : m_extra_mf_fields) idx_with_pending.insert(e.second.m_cache_index);
+  unsigned nlines = m_config.get_num_lines();
+  unsigned resv_lines = 0, orphan_lines = 0;
+  std::vector<unsigned> resv_per_set(m_config.m_nset, 0), orphan_per_set(m_config.m_nset, 0);
+  for (unsigned i = 0; i < nlines; i++) {
+    cache_block_t *b = m_tag_array->get_block(i);
+    if (b->is_reserved_line()) {
+      resv_lines++; resv_per_set[i / m_config.m_assoc]++;
+      if (!idx_with_pending.count(i)) { orphan_lines++; orphan_per_set[i / m_config.m_assoc]++; }
+    }
+  }
+  unsigned full_sets = 0, full_orphan_sets = 0;
+  for (unsigned s = 0; s < m_config.m_nset; s++) {
+    if (resv_per_set[s] == m_config.m_assoc) full_sets++;
+    if (orphan_per_set[s] == m_config.m_assoc) full_orphan_sets++;
+  }
+  fprintf(fp, "  [L2DBG] lines=%u reserved_lines=%u orphan_reserved_lines(no pending fill)=%u sets_all_reserved=%u sets_all_orphan=%u\n",
+          nlines, resv_lines, orphan_lines, full_sets, full_orphan_sets);
+  if (head) {
+    new_addr_type a = head->get_addr();
+    unsigned set = m_config.set_index(m_config.block_addr(a));
+    fprintf(fp, "  [L2DBG] head mf addr=0x%llx write=%d type=%d acc=%d sector_mask=%s set=%u tag=0x%llx\n",
+            (unsigned long long)a, head->is_write(), (int)head->get_type(), (int)head->get_access_type(),
+            head->get_access_sector_mask().to_string().c_str(), set, (unsigned long long)m_config.tag(m_config.block_addr(a)));
+    for (unsigned w = 0; w < m_config.m_assoc; w++) {
+      unsigned i = set * m_config.m_assoc + w;
+      cache_block_t *b = m_tag_array->get_block(i);
+      fprintf(fp, "    way %u idx %u tag=0x%llx sectors=", w, i, (unsigned long long)b->m_tag);
+      for (unsigned sct = 0; sct < SECTOR_CHUNCK_SIZE; sct++) {
+        mem_access_sector_mask_t m; m.set(sct);
+        fprintf(fp, "%s", dbg_st(b->get_status(m)));
+      }
+      bool pend = idx_with_pending.count(i);
+      fprintf(fp, " pending_fill=%d", pend);
+      if (b->is_reserved_line()) {
+        for (unsigned sct = 0; sct < SECTOR_CHUNCK_SIZE; sct++) {
+          mem_access_sector_mask_t m; m.set(sct);
+          if (b->get_status(m) == RESERVED) {
+            new_addr_type sa = b->m_block_addr + sct * SECTOR_SIZE;
+            fprintf(fp, " [sec%u mshr_probe(0x%llx)=%d]", sct, (unsigned long long)m_config.mshr_addr(sa), m_mshrs.probe(m_config.mshr_addr(sa)));
+          }
+        }
+      }
+      fprintf(fp, "\n");
     }
   }
 }

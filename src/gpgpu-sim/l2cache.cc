@@ -668,6 +668,28 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
           assert(!write_sent);
           assert(!read_sent);
           // L2 cache lock-up: will try again next cycle
+          // DEBUG/FIX (peer-request deadlock escape): a request from the peer
+          // chiplet that has been unable to allocate in this (home) L2 for
+          // more than DBG_PEER_ESCAPE cycles is sent to local DRAM without
+          // allocating (like the L2-disabled path). This breaks the cyclic
+          // dependency chiplet0 L2 <-> chiplet1 L2 (both input heads blocked
+          // on sets whose ways are all reserved by misses that are queued
+          // behind each other in the full inter-chiplet request queues).
+          static long long esc_thresh = getenv("DBG_PEER_ESCAPE") ? atoll(getenv("DBG_PEER_ESCAPE")) : 0;
+          if (!from_icnt && esc_thresh > 0 && !mf->is_write()) {
+            if (mf != m_dbg_blocked_mf) {
+              m_dbg_blocked_mf = mf;
+              m_dbg_blocked_since = cycle;
+            } else if ((long long)(cycle - m_dbg_blocked_since) >= esc_thresh &&
+                       !m_L2_dram_queue->full()) {
+              mf->set_status(IN_PARTITION_L2_TO_DRAM_QUEUE,
+                             m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+              m_L2_dram_queue->push(mf);
+              m_chiplet_icnt.from_peer_request()->pop();
+              m_dbg_blocked_mf = NULL;
+              g_dbg_peer_escapes++;
+            }
+          }
         }
         if (accepted) {
           if (from_icnt) {
@@ -1236,4 +1258,28 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
   }
   m_chiplet_icnt.to_peer_request()->push(new_mf);
   ++m_stats->interchip_write_requests;
+}
+
+unsigned long long g_dbg_peer_escapes = 0;
+// ---- DEBUG instrumentation (AccelSim_latest_debug only) ----
+void memory_sub_partition::dbg_dump(FILE *fp) {
+  fprintf(fp, "[SUBPDBG %u] busy=%d icnt_L2=%u/%u L2_dram=%u/%u dram_L2=%u/%u L2_icnt=%u/%u\n",
+          m_id, busy(), m_icnt_L2_queue->get_length(), m_icnt_L2_queue->get_max_len(),
+          m_L2_dram_queue->get_length(), m_L2_dram_queue->get_max_len(),
+          m_dram_L2_queue->get_length(), m_dram_L2_queue->get_max_len(),
+          m_L2_icnt_queue->get_length(), m_L2_icnt_queue->get_max_len());
+  fprintf(fp, "  [CHIPDBG] chiplet=%u to_peer_req=%u/%u from_peer_req=%u/%u(front_ready=%d) to_peer_reply=%u/%u from_peer_reply=%u/%u(front_ready=%d) rop=%zu\n",
+          m_chiplet_id,
+          m_chiplet_icnt.to_peer_request()->size(), m_chiplet_icnt.to_peer_request()->max_size(),
+          m_chiplet_icnt.from_peer_request()->size(), m_chiplet_icnt.from_peer_request()->max_size(),
+          m_chiplet_icnt.from_peer_request()->front_ready(),
+          m_chiplet_icnt.to_peer_reply()->size(), m_chiplet_icnt.to_peer_reply()->max_size(),
+          m_chiplet_icnt.from_peer_reply()->size(), m_chiplet_icnt.from_peer_reply()->max_size(),
+          m_chiplet_icnt.from_peer_reply()->front_ready(), m_rop.size());
+  mem_fetch *head = m_icnt_L2_queue->empty() ? NULL : m_icnt_L2_queue->top();
+  if (m_L2cache) m_L2cache->dbg_dump(fp, head);
+  if (m_L2cache && m_chiplet_icnt.from_peer_request()->front_ready()) {
+    fprintf(fp, "  [CHIPDBG] from_peer_request front (dest chiplet %u):\n", m_chiplet_icnt.from_peer_request()->front().data->get_dest_chiplet());
+    m_L2cache->dbg_dump(fp, m_chiplet_icnt.from_peer_request()->front().data);
+  }
 }
